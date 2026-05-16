@@ -1,0 +1,138 @@
+name: Deploy to Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_sha:
+        description: "Git SHA to deploy (defaults to latest main)"
+        required: false
+        type: string
+      run_migration:
+        description: "Run EF Core migration before deploy?"
+        required: true
+        type: boolean
+        default: false
+
+env:
+  AZURE_REGISTRY: mixpay.azurecr.io
+  IMAGE_NAME: payments-api
+  CONTAINER_APP: mixpay-payments-api
+  RESOURCE_GROUP: mixpay-prod
+  DOTNET_VERSION: "8.0.x"
+
+jobs:
+  validate:
+    name: Pre-deploy validation
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_sha || github.sha }}
+
+      - name: Confirm production deploy
+        run: |
+          echo "Deploying SHA: ${{ inputs.git_sha || github.sha }}"
+          echo "Migration: ${{ inputs.run_migration }}"
+          echo "Target: ${{ env.CONTAINER_APP }} in ${{ env.RESOURCE_GROUP }}"
+
+  build-and-push:
+    name: Build and push Docker image
+    runs-on: ubuntu-latest
+    needs: validate
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_sha || github.sha }}
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set image tag
+        id: meta
+        run: echo "tag=${{ inputs.git_sha || github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Build and push image
+        run: |
+          az acr build \
+            --registry ${{ env.AZURE_REGISTRY }} \
+            --image ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }} \
+            --file Dockerfile \
+            .
+
+  migrate:
+    name: Run EF Core migration
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: inputs.run_migration
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get DB connection string from Key Vault
+        id: kv
+        run: |
+          CONN=$(az keyvault secret show \
+            --vault-name kv-mixpay-prod \
+            --name conn-mixpaydb \
+            --query value -o tsv)
+          echo "::add-mask::$CONN"
+          echo "conn_str=$CONN" >> $GITHUB_OUTPUT
+
+      - name: Run EF Core migration
+        run: |
+          dotnet restore
+          dotnet ef database update \
+            --project src/MixPay.Payments.Api \
+            --connection "${{ steps.kv.outputs.conn_str }}"
+
+  deploy:
+    name: Deploy to Container App
+    runs-on: ubuntu-latest
+    needs: [build-and-push, migrate]
+    if: always() && needs.build-and-push.result == 'success' && (needs.migrate.result == 'success' || needs.migrate.result == 'skipped')
+    environment: production
+    steps:
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Update Container App
+        run: |
+          az containerapp update \
+            --name ${{ env.CONTAINER_APP }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --image ${{ env.AZURE_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image_tag }}
+
+      - name: Wait for rollout
+        run: sleep 60
+
+      - name: Smoke test
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://api.mixpay.io/health)
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed with status $STATUS"
+            exit 1
+          fi
+          echo "Health check passed"
